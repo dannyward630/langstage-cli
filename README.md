@@ -339,6 +339,15 @@ is an MSYS pty pipe rather than a console. `<NUL` counts as empty stdin, not a t
 cat prompt.txt | langstage-cli --demo
 ```
 
+With an explicit `MESSAGE`, the argument wins. The CLI warns on stderr if a pipe or
+redirected file already has data waiting. It does not wait for a slow producer, so a
+warning can be missed. Use `-f -` to read stdin to EOF and send it as one message,
+followed by a blank line and your instruction. Empty input is an error.
+
+```bash
+git diff | langstage-cli -f - "Summarize these changes"
+```
+
 Pass `-q/--quiet` to force the same clean output in a terminal. Set
 [`NO_COLOR`](https://no-color.org) to any non-empty value to turn color off in a terminal
 too; the layout and spinner stay, uncolored. With `TERM=dumb` (Emacs shell, `vim :!`)

@@ -7,12 +7,14 @@ import asyncio
 import atexit
 import concurrent.futures
 import copy
+import io
 import json
 import os
 import queue
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -4273,6 +4275,40 @@ def _snapshot_session_store(workspace: Path) -> Optional[Path]:
     return dst
 
 
+def _stdin_has_data() -> bool:
+    """Check for ignored input without reading or waiting for a producer (gh #256)."""
+    try:
+        stream = getattr(sys.stdin, "buffer", sys.stdin)
+        if isinstance(stream, io.BytesIO):
+            return stream.tell() < stream.getbuffer().nbytes
+        fd = stream.fileno()
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            return stream.tell() < info.st_size
+        if not stat.S_ISFIFO(info.st_mode):
+            return False
+        if IS_WINDOWS:
+            import ctypes
+            from ctypes import wintypes
+
+            available = wintypes.DWORD()
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            peek = ctypes.windll.kernel32.PeekNamedPipe
+            return bool(
+                peek(handle, None, 0, None, ctypes.byref(available), None) and available.value
+            )
+
+        import array
+        import fcntl
+        import termios
+
+        pending = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, pending)
+        return pending[0] > 0
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False  # a closed or uninspectable stream must not prevent MESSAGE
+
+
 def _read_piped_stdin() -> Optional[str]:
     """All of stdin, stripped, when it is piped or redirected; ``None`` on a terminal
     (including a mintty / Git Bash terminal on Windows).
@@ -4466,8 +4502,8 @@ def _print_sessions(workspace: Path) -> None:
     "--file",
     "-f",
     "prompt_file",
-    type=click.Path(exists=True),
-    help="Read input message from a file (any extension)",
+    type=click.Path(exists=True, allow_dash=True),
+    help="Read a file, or use - for piped stdin optionally followed by MESSAGE",
 )
 @click.option(
     "--interactive/--no-interactive",
@@ -4756,11 +4792,20 @@ def main(
 
     try:
         # Handle -f/--file option: read message from file
-        if prompt_file and message is not None:
+        if prompt_file and prompt_file != "-" and message is not None:
             _status(f"{RED}⏺ Error: Cannot use both MESSAGE argument and -f/--file option{RESET}")
             sys.exit(EXIT_USAGE)
 
-        if prompt_file:
+        if prompt_file == "-":
+            if message is not None and not message.strip():
+                _status(f"{RED}⏺ Error: MESSAGE is empty{RESET}")
+                sys.exit(EXIT_USAGE)
+            piped = _read_piped_stdin()
+            if not piped:
+                _status(f"{RED}⏺ Error: no message on stdin for -f -{RESET}")
+                sys.exit(1)
+            message = f"{piped}\n\n{message}" if message is not None else piped
+        elif prompt_file:
             try:
                 message = _read_prompt_file(prompt_file).strip()
                 if not message:
@@ -4777,6 +4822,12 @@ def main(
             if not message.strip():
                 _status(f"{RED}⏺ Error: MESSAGE is empty{RESET}")
                 sys.exit(EXIT_USAGE)
+
+            if not _stdin_is_tty and _stdin_has_data():
+                click.echo(
+                    "Note: piped input ignored because MESSAGE was given. Add -f - to send both.",
+                    err=True,
+                )
 
         # Load TOML configuration (global + project, merged)
         try:

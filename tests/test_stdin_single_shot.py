@@ -64,6 +64,63 @@ def test_message_arg_wins_and_stdin_is_not_read(tmp_path, monkeypatch):
     r = CliRunner().invoke(main, ["--demo", "from the arg"], input="from stdin\n")
     assert r.exit_code == 0, r.output
     assert r.stdout == "(demo agent) You said: from the arg\n", repr(r.stdout)
+    assert "piped input ignored" in r.stderr and "-f -" in r.stderr
+
+
+def test_explicit_stdin_combines_input_and_message(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = CliRunner().invoke(main, ["--demo", "-f", "-", "explain"], input="line one\nline two\n")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == "(demo agent) You said: line one\nline two\n\nexplain\n"
+    assert "ignored" not in r.stderr
+
+
+def test_explicit_stdin_requires_input(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = CliRunner().invoke(main, ["--demo", "-f", "-", "explain"], input="")
+    assert r.exit_code == 1
+    assert "no message on stdin" in r.stderr
+
+
+def test_explicit_stdin_alone(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    r = CliRunner().invoke(main, ["--demo", "-f", "-"], input="hello\n")
+    assert r.exit_code == 0
+    assert r.stdout == "(demo agent) You said: hello\n"
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_message_warns_about_waiting_input(tmp_path, redirect):
+    prompt = tmp_path / "prompt.txt"
+    prompt.write_text("from stdin")
+    cmd = [sys.executable, "-c", "from langstage_cli.cli import main; main()", "--demo", "hello"]
+    with prompt.open() as stream:
+        source = {"stdin": stream} if redirect else {"input": "from stdin"}
+        result = subprocess.run(
+            cmd, cwd=tmp_path, text=True, capture_output=True, timeout=15, **source
+        )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "(demo agent) You said: hello\n"
+    assert "piped input ignored" in result.stderr and "-f -" in result.stderr
+
+
+def test_message_does_not_wait_for_open_pipe(tmp_path):
+    cmd = [sys.executable, "-c", "from langstage_cli.cli import main; main()", "--demo", "hello"]
+    with subprocess.Popen(
+        cmd,
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.wait(timeout=15) == 0
+            assert "hello" in proc.stdout.read()
+            assert "ignored" not in proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def test_list_sessions_does_not_need_stdin(tmp_path, monkeypatch):
